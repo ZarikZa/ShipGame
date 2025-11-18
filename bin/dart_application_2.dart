@@ -1,5 +1,79 @@
 import 'dart:io';
+import 'dart:convert';
+import 'dart:async';
+import 'dart:isolate';
 import 'dart:math';
+
+final gameLog = GameLog();
+final playerStats = PlayerStats();
+
+class GameLog {
+  final String logFile = 'game_log.txt';
+  final String gameStatsFile = 'current_game_stats.txt';
+  
+  Future<void> logAction(String action) async {
+    try {
+      final file = File(logFile);
+      final timestamp = DateTime.now().toString();
+      await file.writeAsString('[$timestamp] $action\n', mode: FileMode.append);
+    } catch (e) {
+      print('Ошибка записи в лог: $e');
+    }
+  }
+  
+  Future<void> logError(String player, String action, String error) async {
+    await logAction('Игрок $player пытался $action, вызвана ошибка: "$error"');
+  }
+  
+  Future<void> saveGameStats(String stats) async {
+    try {
+      final file = File(gameStatsFile);
+      await file.writeAsString(stats);
+    } catch (e) {
+      print('Ошибка сохранения статистики игры: $e');
+    }
+  }
+  
+  Future<void> clearGameStats() async {
+    try {
+      final file = File(gameStatsFile);
+      if (await file.exists()) {
+        await file.writeAsString('');
+      }
+    } catch (e) {
+      print('Ошибка очистки статистики игры: $e');
+    }
+  }
+}
+
+class PlayerStats {
+  Future<Map<String, dynamic>> loadPlayerStats(String playerName) async {
+    try {
+      final file = File('${playerName}_stats.json');
+      if (await file.exists()) {
+        final contents = await file.readAsString();
+        return json.decode(contents);
+      }
+    } catch (e) {
+      print('Ошибка загрузки статистики игрока $playerName: $e');
+    }
+    return {
+      'name': playerName,
+      'gamesPlayed': 0,
+      'wins': 0,
+      'losses': 0
+    };
+  }
+  
+  Future<void> savePlayerStats(Map<String, dynamic> stats) async {
+    try {
+      final file = File('${stats['name']}_stats.json');
+      await file.writeAsString(json.encode(stats));
+    } catch (e) {
+      print('Ошибка сохранения статистики игрока: $e');
+    }
+  }
+}
 
 class Ship {
   String name;
@@ -36,13 +110,17 @@ class Player {
   late List<List<String>> board;
   late List<Ship> ships;
   bool isBot;
+  
+  int hits = 0;
+  int misses = 0;
+  Map<String, int> shipStatus = {'intact': 0, 'damaged': 0, 'sunk': 0};
 
   Player(this.name, int boardSize, {this.isBot = false}) {
     board = List.generate(boardSize, (_) => List.filled(boardSize, ' '));
     ships = [];
   }
 
-  void placeShipsManually(List<int> shipSizes) {
+  Future<void> placeShipsManually(List<int> shipSizes) async {
     print('\n=== ${name.toUpperCase()} РАЗМЕЩАЕТ КОРАБЛИ ===');
     
     for (int i = 0; i < shipSizes.length; i++) {
@@ -56,17 +134,19 @@ class Player {
         print('Осталось разместить: ${shipSizes.length - i} кораблей');
         
         print('Введите начальную координату (например, A1):');
-        String startCoord = stdin.readLineSync()?.toUpperCase() ?? '';
+        String startCoord = await _readLineAsync();
+        startCoord = startCoord.toUpperCase();
         
         print('Выберите направление (H - горизонтально, V - вертикально):');
-        String direction = stdin.readLineSync()?.toUpperCase() ?? '';
+        String direction = await _readLineAsync();
+        direction = direction.toUpperCase();
         
         try {
           int x = startCoord.codeUnitAt(0) - 65;
           int y = int.parse(startCoord.substring(1)) - 1;
           bool horizontal = direction == 'H';
           
-          if (_canPlaceShip(x, y, size, horizontal)) {
+          if (await _canPlaceShip(x, y, size, horizontal)) {
             Ship ship = Ship('Корабль $size', size);
             
             for (int j = 0; j < size; j++) {
@@ -80,20 +160,85 @@ class Player {
             ships.add(ship);
             placed = true;
             print('Корабль размещен успешно!');
+            await gameLog.logAction('Игрок $name разместил корабль размером $size на $startCoord');
           } else {
             print('Невозможно разместить корабль здесь!');
+            await gameLog.logError(name, 'разместить корабль на $startCoord', 'Поле уже занято кораблем или рядом с другим кораблем');
           }
         } catch (e) {
           print('Неверный формат ввода! Используйте формат: A1 и H/V');
+          await gameLog.logError(name, 'разместить корабль', 'Неверный формат ввода: $startCoord');
         }
       }
     }
+    
+    shipStatus['intact'] = ships.length;
     
     print('\nВсе корабли размещены!');
     print('Ваше итоговое поле:');
     displayBoard(true);
     print('\nНажмите Enter чтобы продолжить...');
-    stdin.readLineSync();
+    await _readLineAsync();
+  }
+
+  Future<String> _readLineAsync() async {
+    return await Future(() => stdin.readLineSync() ?? '');
+  }
+
+  Future<bool> _canPlaceShip(int x, int y, int size, bool horizontal) async {
+    final receivePort = ReceivePort();
+    await Isolate.spawn(_checkShipPlacementIsolate, {
+      'sendPort': receivePort.sendPort,
+      'x': x,
+      'y': y,
+      'size': size,
+      'horizontal': horizontal,
+      'boardSize': board.length,
+      'board': board
+    });
+    
+    return await receivePort.first as bool;
+  }
+
+  static void _checkShipPlacementIsolate(Map<String, dynamic> message) async {
+    final sendPort = message['sendPort'] as SendPort;
+    final x = message['x'] as int;
+    final y = message['y'] as int;
+    final size = message['size'] as int;
+    final horizontal = message['horizontal'] as bool;
+    final boardSize = message['boardSize'] as int;
+    final board = message['board'] as List<List<String>>;
+    
+    bool canPlace = true;
+    
+    for (int i = 0; i < size; i++) {
+      int posX = horizontal ? x + i : x;
+      int posY = horizontal ? y : y + i;
+      
+      if (posX >= boardSize || posY >= boardSize) {
+        canPlace = false;
+        break;
+      }
+      
+      for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+          int checkX = posX + dx;
+          int checkY = posY + dy;
+          
+          if (checkX >= 0 && checkX < boardSize && 
+              checkY >= 0 && checkY < boardSize) {
+            if (board[checkY][checkX] == 'S') {
+              canPlace = false;
+              break;
+            }
+          }
+        }
+        if (!canPlace) break;
+      }
+      if (!canPlace) break;
+    }
+    
+    sendPort.send(canPlace);
   }
 
   void placeShipsAuto(List<int> shipSizes) {
@@ -107,7 +252,7 @@ class Player {
         int y = random.nextInt(board.length);
         bool horizontal = random.nextBool();
         
-        if (_canPlaceShip(x, y, size, horizontal)) {
+        if (_canPlaceShipSync(x, y, size, horizontal)) {
           Ship ship = Ship('Корабль $size', size);
           
           for (int i = 0; i < size; i++) {
@@ -123,9 +268,11 @@ class Player {
         }
       }
     }
+    
+    shipStatus['intact'] = ships.length;
   }
 
-  bool _canPlaceShip(int x, int y, int size, bool horizontal) {
+  bool _canPlaceShipSync(int x, int y, int size, bool horizontal) {
     for (int i = 0; i < size; i++) {
       int posX = horizontal ? x + i : x;
       int posY = horizontal ? y : y + i;
@@ -151,18 +298,28 @@ class Player {
     return true;
   }
 
-  String attack(int x, int y, Player opponent) {
+  Future<String> attack(int x, int y, Player opponent) async {
     if (x < 0 || x >= board.length || y < 0 || y >= board.length) {
+      await gameLog.logError(name, 'атаковать позицию ${String.fromCharCode(65 + x)}${y + 1}', 'Неверные координаты');
       return 'invalid';
     }
     
     if (opponent.board[y][x] == 'X' || opponent.board[y][x] == '•') {
+      await gameLog.logError(name, 'атаковать позицию ${String.fromCharCode(65 + x)}${y + 1}', 'Вы уже ходили на данное поле');
       return 'already';
     }
     
     for (Ship ship in opponent.ships) {
       if (ship.hit(x, y)) {
         opponent.board[y][x] = 'X';
+        hits++;
+        
+        await _updateShipStats(opponent);
+        
+        String result = ship.isSunk ? 'sunk' : 'hit';
+        String resultText = ship.isSunk ? 'потоплен' : 'подбит';
+        
+        await gameLog.logAction('Игрок $name сделал ход на ${String.fromCharCode(65 + x)}${y + 1}, результат: $resultText');
         
         if (ship.isSunk) {
           return 'sunk';
@@ -172,7 +329,37 @@ class Player {
     }
     
     opponent.board[y][x] = '•';
+    misses++;
+    await gameLog.logAction('Игрок $name сделал ход на ${String.fromCharCode(65 + x)}${y + 1}, результат: промах');
     return 'miss';
+  }
+
+  Future<void> _updateShipStats(Player player) async {
+    int intact = 0;
+    int damaged = 0;
+    int sunk = 0;
+    
+    for (var ship in player.ships) {
+      int hitCount = ship.positions.where((pos) => pos[2] == 1).length;
+      
+      if (hitCount == 0) {
+        intact++;
+      } else if (hitCount < ship.size) {
+        damaged++;
+      } else {
+        sunk++;
+      }
+    }
+    
+    player.shipStatus = {
+      'intact': intact,
+      'damaged': damaged,
+      'sunk': sunk
+    };
+  }
+
+  String getGameStats() {
+    return '$name: $hits попаданий, $misses промахов, ${shipStatus['intact']} кораблей целы, ${shipStatus['damaged']} подбито, ${shipStatus['sunk']} потоплено';
   }
 
   void displayBoard(bool showShips) {
@@ -226,40 +413,65 @@ class BattleshipGame {
     }
   }
 
-  void initialize() {
+  Future<void> initialize() async {
     print('=== МОРСКОЙ БОЙ ===');
     
     if (!vsBot) {
       print('Введите имя первого игрока:');
-      String name1 = stdin.readLineSync() ?? 'Игрок 1';
+      String name1 = await _readLineAsync();
       print('Введите имя второго игрока:');
-      String name2 = stdin.readLineSync() ?? 'Игрок 2';
+      String name2 = await _readLineAsync();
+      
+      final stats1 = await playerStats.loadPlayerStats(name1);
+      final stats2 = await playerStats.loadPlayerStats(name2);
+      
+      print('Статистика $name1: ${stats1['gamesPlayed']} игр, ${stats1['wins']} побед, ${stats1['losses']} поражений');
+      print('Статистика $name2: ${stats2['gamesPlayed']} игр, ${stats2['wins']} побед, ${stats2['losses']} поражений');
       
       player1 = Player(name1, boardSize);
       player2 = Player(name2, boardSize);
       
-      player1.placeShipsManually(shipSizes);
+      await player1.placeShipsManually(shipSizes);
       print('\n' * 50);
-      player2.placeShipsManually(shipSizes);
+      await player2.placeShipsManually(shipSizes);
     } else {
       print('Введите ваше имя:');
-      String name = stdin.readLineSync() ?? 'Игрок';
+      String name = await _readLineAsync();
+      
+      final stats = await playerStats.loadPlayerStats(name);
+      print('Ваша статистика: ${stats['gamesPlayed']} игр, ${stats['wins']} побед, ${stats['losses']} поражений');
       
       player1 = Player(name, boardSize);
       player2 = Player('Бот', boardSize, isBot: true);
       
-      player1.placeShipsManually(shipSizes);
+      await player1.placeShipsManually(shipSizes);
       print('\nБот размещает корабли...');
       player2.placeShipsAuto(shipSizes);
       print('Бот разместил корабли!');
     }
+    
+    await _saveGameStats();
   }
 
-  bool playerTurn(Player currentPlayer, Player opponent) {
+  Future<String> _readLineAsync() async {
+    return await Future(() => stdin.readLineSync() ?? '');
+  }
+
+  Future<void> _saveGameStats() async {
+    String stats = '''
+Статистика текущей игры:
+${player1.getGameStats()}
+${player2.getGameStats()}
+''';
+    await gameLog.saveGameStats(stats);
+  }
+
+  Future<bool> playerTurn(Player currentPlayer, Player opponent) async {
     while (true) {
       print('\n' * 50);
       print('=== Ход игрока: ${currentPlayer.name} ===');
       print('\nВаше поле:');
+
       currentPlayer.displayBoard(true);
       
       if (!vsBot || currentPlayer.isBot == false) {
@@ -267,17 +479,26 @@ class BattleshipGame {
         opponent.displayBoard(false);
       }
       
-      int x, y;
+      await _saveGameStats();
+      print('\nТекущая статистика:');
+      print(player1.getGameStats());
+      print(player2.getGameStats());
+      
+      int x = 0;
+      int y =0;
       
       if (currentPlayer.isBot) {
-        Random random = Random();
-        x = random.nextInt(boardSize);
-        y = random.nextInt(boardSize);
+        await for (var move in _generateBotMoves()) {
+          x = move[0];
+          y = move[1];
+          break; 
+        }
         
         print('\nБот атакует: ${String.fromCharCode(65 + x)}${y + 1}');
       } else {
         print('\nВведите координаты для атаки (например, A5):');
-        String input = stdin.readLineSync()?.toUpperCase() ?? '';
+        String input = await _readLineAsync();
+        input = input.toUpperCase();
         
         if (input.length < 2) {
           print('Неверный формат! Попробуйте снова.');
@@ -293,7 +514,7 @@ class BattleshipGame {
         }
       }
       
-      String result = currentPlayer.attack(x, y, opponent);
+      String result = await currentPlayer.attack(x, y, opponent);
       
       switch (result) {
         case 'invalid':
@@ -325,8 +546,19 @@ class BattleshipGame {
     }
   }
 
-  void play() {
-    initialize();
+  Stream<List<int>> _generateBotMoves() async* {
+    Random random = Random();
+    
+    await Future.delayed(Duration(seconds: 2));
+    
+    int x = random.nextInt(boardSize);
+    int y = random.nextInt(boardSize);
+    
+    yield [x, y];
+  }
+
+  Future<void> play() async {
+    await initialize();
     
     Player currentPlayer = player1;
     Player opponent = player2;
@@ -335,28 +567,29 @@ class BattleshipGame {
       bool continueTurn = true;
       
       while (continueTurn) {
-        if (vsBot && currentPlayer.isBot) {
-          continueTurn = playerTurn(currentPlayer, opponent);
-        } else {
-          continueTurn = playerTurn(currentPlayer, opponent);
-        }
+        continueTurn = await playerTurn(currentPlayer, opponent);
         
         if (opponent.allShipsSunk()) {
           print('\n' * 50);
           print('=== ИГРА ОКОНЧЕНА ===');
           print('Победитель: ${currentPlayer.name}');
+          
+          await _updatePlayerStats(currentPlayer, opponent);
+          
+          await gameLog.clearGameStats();
+          
           return;
         }
         
         if (continueTurn && !currentPlayer.isBot) {
           print('\nНажмите Enter для дополнительного хода...');
-          stdin.readLineSync();
+          await _readLineAsync();
         }
       }
       
       if (!vsBot || !currentPlayer.isBot) {
         print('\nНажмите Enter для передачи хода...');
-        stdin.readLineSync();
+        await _readLineAsync();
       }
       
       Player temp = currentPlayer;
@@ -364,9 +597,27 @@ class BattleshipGame {
       opponent = temp;
     }
   }
+
+  Future<void> _updatePlayerStats(Player winner, Player loser) async {
+    final winnerStats = await playerStats.loadPlayerStats(winner.name);
+    final loserStats = await playerStats.loadPlayerStats(loser.name);
+    
+    winnerStats['gamesPlayed'] = (winnerStats['gamesPlayed'] ?? 0) + 1;
+    winnerStats['wins'] = (winnerStats['wins'] ?? 0) + 1;
+    
+    loserStats['gamesPlayed'] = (loserStats['gamesPlayed'] ?? 0) + 1;
+    loserStats['losses'] = (loserStats['losses'] ?? 0) + 1;
+    
+    await playerStats.savePlayerStats(winnerStats);
+    await playerStats.savePlayerStats(loserStats);
+    
+    print('\nСтатистика обновлена!');
+    print('${winner.name}: ${winnerStats['wins']} побед, ${winnerStats['losses']} поражений');
+    print('${loser.name}: ${loserStats['wins']} побед, ${loserStats['losses']} поражений');
+  }
 }
 
-void main() {
+void main() async {
   while (true) {
     print('=== МОРСКОЙ БОЙ ===');
     print('1. Игра против другого игрока');
@@ -407,7 +658,7 @@ void main() {
     bool vsBot = choice == '2';
     
     BattleshipGame game = BattleshipGame(boardSize, vsBot);
-    game.play();
+    await game.play();
     
     print('\nХотите сыграть еще раз? (y/n):');
     String? playAgain = stdin.readLineSync()?.toLowerCase();
